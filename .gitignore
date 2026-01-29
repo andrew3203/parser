@@ -15,10 +15,14 @@ wheels/
 # Database files containing sensitive tokens
 db.json
 db.json.backup
+data/db.json
+data/db.json.*
+data/*.backup
 
 # Logs
 *.log
-logs/
+logs/*
+!logs/.gitkeep
 
 # IDE
 .vscode/

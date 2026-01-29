@@ -4,8 +4,10 @@ Extracts Bearer token and cookies from the authenticated session.
 """
 
 import asyncio
+import errno
 import json
 import logging
+import os
 import random
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,6 +20,9 @@ from playwright_stealth import Stealth
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+# Global lock to prevent concurrent writes from scheduler/manual refresh
+_DB_WRITE_LOCK = asyncio.Lock()
 
 
 class FinanceMarkerParser:
@@ -56,28 +61,58 @@ class FinanceMarkerParser:
         Args:
             data: Dictionary containing token and cookies
         """
-        try:
-            # Create backup if file exists
-            if self.db_path.exists():
-                backup_path = self.db_path.with_suffix('.json.backup')
-                async with aiofiles.open(self.db_path, 'r', encoding='utf-8') as f:
-                    backup_content = await f.read()
-                async with aiofiles.open(backup_path, 'w', encoding='utf-8') as f:
-                    await f.write(backup_content)
-                logger.info(f"Created backup: {backup_path}")
-            
-            # Write to temporary file first
-            temp_path = self.db_path.with_suffix('.json.tmp')
-            async with aiofiles.open(temp_path, 'w', encoding='utf-8') as f:
-                await f.write(json.dumps(data, indent=2, ensure_ascii=False))
-            
-            # Atomic rename
-            temp_path.rename(self.db_path)
-            logger.info(f"Successfully saved data to {self.db_path}")
-            
-        except Exception as e:
-            logger.error(f"Error saving to database: {e}")
-            raise
+        async with _DB_WRITE_LOCK:
+            try:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+                payload = json.dumps(data, indent=2, ensure_ascii=False)
+
+                # Create backup if file exists
+                if self.db_path.exists():
+                    backup_path = self.db_path.with_name(self.db_path.name + ".backup")
+                    async with aiofiles.open(self.db_path, 'r', encoding='utf-8') as f:
+                        backup_content = await f.read()
+                    async with aiofiles.open(backup_path, 'w', encoding='utf-8') as f:
+                        await f.write(backup_content)
+                    logger.info(f"Created backup: {backup_path}")
+
+                # Write to temporary file first (best effort)
+                temp_path = self.db_path.with_name(self.db_path.name + ".tmp")
+                async with aiofiles.open(temp_path, 'w', encoding='utf-8') as f:
+                    await f.write(payload)
+
+                # Prefer atomic replace when possible (same filesystem)
+                try:
+                    os.replace(temp_path, self.db_path)
+                    logger.info(f"Successfully saved data to {self.db_path}")
+                    return
+                except OSError as e:
+                    # On Docker Desktop/macOS a bind-mounted *file* is a mountpoint;
+                    # replacing it via rename/replace can fail with EBUSY.
+                    if e.errno != errno.EBUSY:
+                        raise
+
+                    logger.warning(
+                        "Atomic replace failed (mountpoint busy). "
+                        "Falling back to direct overwrite of %s",
+                        self.db_path,
+                    )
+
+                # Fallback: overwrite the target file directly
+                async with aiofiles.open(self.db_path, 'w', encoding='utf-8') as f:
+                    await f.write(payload)
+
+                # Cleanup temp file if it still exists
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+                logger.info(f"Successfully saved data to {self.db_path} (non-atomic fallback)")
+
+            except Exception as e:
+                logger.error(f"Error saving to database: {e}")
+                raise
     
     async def _setup_request_interception(self, page: Page) -> dict:
         """

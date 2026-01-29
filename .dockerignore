@@ -16,7 +16,7 @@ venv/
 ENV/
 env/
 
-# Environment variables (NEVER include in image!)
+# Environment variables
 .env
 
 # Git
@@ -33,7 +33,6 @@ env/
 .DS_Store
 
 # Documentation
-README.md
 *.md
 docs/
 
@@ -41,9 +40,10 @@ docs/
 *.log
 logs/
 
-# Database backups (include base db.json but not backups)
-db.json.backup
-db.json.tmp
+# Database (never include tokens in build context)
+db.json
+db.json.*
+data/
 
 # Testing
 .pytest_cache/
@@ -68,3 +68,9 @@ Dockerfile
 *.tmp
 *.temp
 .cache/
+
+# uv cache
+.uv/
+
+# Python version
+.python-version

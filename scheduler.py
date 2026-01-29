@@ -6,10 +6,10 @@ Runs parsing at a random time between configured hours.
 import asyncio
 import logging
 import random
-from datetime import datetime, time
+from datetime import datetime, time, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 
 from config import settings
@@ -93,16 +93,42 @@ def get_random_time_in_range(start_hour: int, end_hour: int) -> time:
     second = random.randint(0, 59)
     
     logger.info(
-        f"Scheduled daily parsing at {hour:02d}:{minute:02d}:{second:02d}"
+        f"Scheduled parsing time at {hour:02d}:{minute:02d}:{second:02d}"
     )
     
     return time(hour=hour, minute=minute, second=second)
 
 
+def get_next_run_datetime(start_hour: int, end_hour: int) -> datetime:
+    """
+    Calculate the next run datetime within the time window.
+    Ensures the datetime is in the future (UTC).
+    """
+    now = datetime.now(timezone.utc)
+    random_time = get_random_time_in_range(start_hour, end_hour)
+
+    candidate_date = now.date()
+    window_end = datetime.combine(
+        candidate_date, time(hour=end_hour), tzinfo=timezone.utc
+    )
+
+    if now >= window_end:
+        candidate_date = candidate_date + timedelta(days=1)
+
+    candidate_dt = datetime.combine(
+        candidate_date, random_time, tzinfo=timezone.utc
+    )
+
+    if candidate_dt <= now:
+        candidate_dt = candidate_dt + timedelta(days=1)
+
+    return candidate_dt
+
+
 async def start_scheduler():
     """
     Initialize and start the APScheduler.
-    Schedules daily parsing at a random time in the configured range.
+    Schedules parsing every 3 days at a random time in the configured range.
     """
     global scheduler
     
@@ -138,19 +164,18 @@ async def start_scheduler():
             )
             start_hour, end_hour = 12, 14
         
-        # Schedule daily job at random time
-        random_time = get_random_time_in_range(start_hour, end_hour)
+        # Schedule job every 3 days starting at the next time window
+        next_run = get_next_run_datetime(start_hour, end_hour)
         
         scheduler.add_job(
             run_parsing_job,
-            trigger=CronTrigger(
-                hour=random_time.hour,
-                minute=random_time.minute,
-                second=random_time.second,
+            trigger=IntervalTrigger(
+                days=3,
+                start_date=next_run,
                 timezone='UTC'
             ),
-            id='daily_parsing',
-            name='Daily FinanceMarker Parsing',
+            id='parsing_every_3_days',
+            name='FinanceMarker Parsing (Every 3 Days)',
             replace_existing=True,
         )
         
@@ -159,12 +184,13 @@ async def start_scheduler():
         
         logger.info(
             f"Scheduler started successfully. "
-            f"Daily parsing scheduled at {random_time.strftime('%H:%M:%S')} UTC "
+            f"Parsing scheduled every 3 days starting at "
+            f"{next_run.strftime('%Y-%m-%d %H:%M:%S')} UTC "
             f"(range: {start_hour:02d}:00-{end_hour:02d}:00)"
         )
         
         # Log next run time
-        job = scheduler.get_job('daily_parsing')
+        job = scheduler.get_job('parsing_every_3_days')
         if job:
             next_run = job.next_run_time
             logger.info(f"Next scheduled run: {next_run}")

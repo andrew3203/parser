@@ -1,20 +1,25 @@
-version: '3.8'
-
 services:
   parser:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: deepbriefparser
+    networks:
+      - deep_brief_net
     ports:
       - "8111:8111"
     env_file:
       - .env
+    environment:
+      # Store db.json inside a directory bind-mount so atomic replace works reliably
+      - DB_FILE_PATH=/app/data/db.json
     volumes:
-      # Persist database file
-      - ./db.json:/app/db.json
-      # Optional: persist logs
+      # Persist database directory with tokens (avoid bind-mounting a single file)
+      - ./data:/app/data
+      # Persist logs directory
       - ./logs:/app/logs
+      # Mount .env file explicitly (in addition to env_file)
+      - ./.env:/app/.env:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8111/health"]
@@ -36,3 +41,8 @@ services:
         reservations:
           cpus: '0.5'
           memory: 512M
+
+
+networks:
+  deep_brief_net:
+    external: true

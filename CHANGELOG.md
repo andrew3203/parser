@@ -14,8 +14,29 @@
   - More realistic browser dimensions
   - Matches common laptop screen sizes
   - Updated mouse movement coordinates accordingly (100-1340, 100-800)
+- **Docker Configuration**:
+  - Removed obsolete `version` attribute from docker-compose.yml
+  - **Properly implemented multi-stage Docker build**:
+    - Stage 1 (builder): Install dependencies with uv sync
+    - Stage 2 (runtime): Copy only .venv to Playwright image
+    - Use official uv binary: `COPY --from=ghcr.io/astral-sh/uv:latest`
+    - Cache mounts for faster rebuilds
+    - Clean up unnecessary files from .venv (__pycache__, *.pyc, etc.)
+  - Fixed health check port mismatch (8000 → 8111)
+  - Added explicit .env file volume mount (read-only)
+  - Created logs directory with .gitkeep
 
 ### Added
+- **Makefile**: Convenient commands for building and managing Docker containers
+  - `make build-base` - Build base image with dependencies
+  - `make build` - Quick build when code changes
+  - `make dev` - Development workflow (build + up + logs)
+  - `make quick` - Quick restart after code changes
+  - 30+ useful commands for development and operations
+- **Split Dockerfile architecture**:
+  - `Dockerfile.baseimage` - Heavy base image with all dependencies (build rarely)
+  - `Dockerfile` - Light app image with only code (build frequently)
+  - Faster rebuilds during development
 - Complete parser implementation with 7-step authentication flow
 - Human behavior simulation (mouse movement, typing delays)
 - Token extraction via API request interception
