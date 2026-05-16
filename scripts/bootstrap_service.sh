@@ -24,7 +24,7 @@
 #   SWARM_HOST=<manager IP> \
 #   bash scripts/bootstrap_service.sh
 #
-# Опционально: DEPLOY_USER=deploy, PARSER_TIMEOUT_SECONDS=120
+# Опционально: DEPLOY_USER=deploy, PARSER_TIMEOUT_SECONDS=120, KEEP_PARSER_RUNNING=1
 # =====================================================================
 set -euo pipefail
 
@@ -34,24 +34,38 @@ PARSER_TIMEOUT_SECONDS="${PARSER_TIMEOUT_SECONDS:-120}"
 
 SSH="ssh ${DEPLOY_USER}@${SWARM_HOST}"
 
-echo "[1/3] Ждём healthy parser service (timeout ${PARSER_TIMEOUT_SECONDS}s)"
+echo "[1/5] Disable parser cron (lockfile) + scale parser=1"
+# Parser service создан с --replicas 0 (cron-driven, 08-11 UTC daily).
+# Lockfile блокирует cron от scale=0 посреди этого bootstrap'а.
+$SSH "touch /tmp/parser-cron.disabled" || true
+trap "ssh ${DEPLOY_USER}@${SWARM_HOST} rm -f /tmp/parser-cron.disabled 2>/dev/null || true" EXIT
+
+$SSH 'docker service scale deepbrief_parser=1 --detach=false' || {
+  echo "ERROR: не смог поднять parser. Проверь что CI workflow создал service."
+  exit 1
+}
+
+echo "[2/5] Ждём healthy parser (timeout ${PARSER_TIMEOUT_SECONDS}s)"
 START=$(date +%s)
 while true; do
   STATE=$($SSH "docker service ps deepbrief_parser --filter desired-state=running --format '{{.CurrentState}}' | head -1" 2>/dev/null || echo "")
   echo "  parser: $STATE"
   if [[ "$STATE" =~ ^Running ]]; then
-    echo "  ✓ parser Running"
-    break
+    # Дополнительно дёрнем /health внутри контейнера
+    if $SSH "docker exec \$(docker ps -q -f name=deepbrief_parser | head -1) curl -fsS http://localhost:8111/health >/dev/null 2>&1"; then
+      echo "  ✓ parser healthy"
+      break
+    fi
   fi
   if (( $(date +%s) - START > PARSER_TIMEOUT_SECONDS )); then
-    echo "ERROR: parser не Running за ${PARSER_TIMEOUT_SECONDS}s."
+    echo "ERROR: parser не healthy за ${PARSER_TIMEOUT_SECONDS}s."
     echo "Проверь: ssh deploy@$SWARM_HOST docker service logs deepbrief_parser"
     exit 1
   fi
   sleep 5
 done
 
-echo "[2/3] Trigger POST /refresh — Playwright + login + token extract (до 10 минут)"
+echo "[3/5] Trigger POST /refresh — Playwright + login + token extract (до 10 минут)"
 $SSH "docker exec \$(docker ps -q -f name=deepbrief_parser | head -1) \
   curl -sf --max-time 600 -X POST http://localhost:8111/refresh" || {
   echo "WARN: /refresh failed."
@@ -62,7 +76,7 @@ $SSH "docker exec \$(docker ps -q -f name=deepbrief_parser | head -1) \
   exit 1
 }
 
-echo "[3/3] Verify: /auth возвращает token"
+echo "[4/5] Verify: /auth возвращает token"
 if $SSH "docker exec \$(docker ps -q -f name=deepbrief_parser | head -1) \
   curl -sf http://localhost:8111/auth" | grep -q '"token"'; then
   echo "  ✓ token present"
@@ -71,10 +85,21 @@ else
   exit 1
 fi
 
+if [[ "${KEEP_PARSER_RUNNING:-0}" == "1" ]]; then
+  echo "[5/5] KEEP_PARSER_RUNNING=1 — оставляем parser running"
+else
+  echo "[5/5] Scale parser=0 (возвращаем в idle — cron поднимет 08:00 UTC завтра)"
+  $SSH 'docker service scale deepbrief_parser=0 --detach=false' || {
+    echo "  WARN: не смог scale parser=0. Сделай руками: docker service scale deepbrief_parser=0"
+  }
+fi
+
+# Удаляем lockfile (trap EXIT тоже сделает, но явно для clarity)
+$SSH "rm -f /tmp/parser-cron.disabled" 2>/dev/null || true
+
 echo ""
 echo "DONE. Parser готов. api_app может звать http://parser:8111/auth."
 echo ""
-echo "APScheduler внутри parser сам refresh'нёт token раз в день в окно"
-echo "12-14 UTC (PARSER_SCHEDULE_START/END в .env.parser). Также cron на"
-echo "manager-ноде scale'ит parser в 08-11 UTC ежедневно для celery_beat"
-echo "sync задач (см. bootstrap_server_a.sh)."
+echo "Дальнейшие refresh'и токена — раз в день в окно 08-11 UTC (manager cron"
+echo "scale=1 → APScheduler внутри parser refresh'ит → scale=0). См."
+echo ".env.parser PARSER_SCHEDULE_START/END (должно быть 8/10 UTC для align)."

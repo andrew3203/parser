@@ -76,7 +76,7 @@ jobs:
         run: |
           ssh -o StrictHostKeyChecking=accept-new deploy@$HOST bash -s <<EOF
           set -euo pipefail
-          echo "$DO_TOKEN" | docker login -u "$DO_TOKEN" --password-stdin registry.digitalocean.com
+          echo "$DO_TOKEN" | docker login -u _token --password-stdin registry.digitalocean.com
 
           # Parser service create при первом запуске, update дальше.
           # Placement: worker (изоляция Playwright от backend сервисов).
