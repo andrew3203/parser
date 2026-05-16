@@ -1,0 +1,103 @@
+name: Deploy Parser
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-parser
+  cancel-in-progress: false
+
+env:
+  REGISTRY: registry.digitalocean.com/${{ secrets.DOCR_REGISTRY_NAME }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: t
+        run: echo "tag=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      - run: doctl registry login --expiry-seconds 1200
+
+      # baseimage (Playwright + Chromium — ~1.5GB). GHA cache избегает пересборки
+      # на каждом push (она меняется редко).
+      - name: Build baseimage
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.baseimage
+          tags: deepbriefparser-base:latest
+          load: true
+          cache-from: type=gha,scope=parser-base
+          cache-to: type=gha,mode=max,scope=parser-base
+
+      # app image поверх baseimage (быстрая сборка, меняется на каждом push)
+      - name: Build app image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          tags: |
+            ${{ env.REGISTRY }}/parser:${{ steps.t.outputs.tag }}
+            ${{ env.REGISTRY }}/parser:latest
+          push: true
+          cache-from: type=gha,scope=parser
+          cache-to: type=gha,mode=max,scope=parser
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Pre-condition: bootstrap_env.sh должен быть запущен ОДИН раз перед первым push'ом.
+    # Он подготовил manager: ~/deepbrief/.env.parser заполнен FinanceMarker creds.
+    # CI делает только service create/update.
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SWARM_SSH_KEY }}
+
+      - name: Deploy on manager
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          REGISTRY: ${{ env.REGISTRY }}
+          DO_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          HOST: ${{ secrets.SWARM_MANAGER_HOST }}
+        run: |
+          ssh -o StrictHostKeyChecking=accept-new deploy@$HOST bash -s <<EOF
+          set -euo pipefail
+          echo "$DO_TOKEN" | docker login -u "$DO_TOKEN" --password-stdin registry.digitalocean.com
+
+          # Parser service create при первом запуске, update дальше.
+          # Placement: worker (изоляция Playwright от backend сервисов).
+          # replicas: 0 — поднимается cron'ом на manager в окне 08-11 UTC ежедневно
+          # (см. bootstrap_server_a.sh) или через scale=1 в bootstrap_service.sh / seed_data.sh.
+          if ! docker service inspect deepbrief_parser >/dev/null 2>&1; then
+            docker service create --name deepbrief_parser \
+              --network deepbrief_net --env-file ~/deepbrief/.env.parser \
+              --constraint 'node.role==worker' \
+              --mount type=volume,source=parser_data,target=/app/data \
+              --replicas 0 \
+              --limit-cpu 2 --limit-memory 2500M --reserve-memory 600M \
+              --restart-condition on-failure \
+              --health-cmd "curl -f http://localhost:8111/health" \
+              --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 60s \
+              --with-registry-auth \
+              "$REGISTRY/parser:$TAG"
+            echo "parser service created (replicas:0 — cron поднимет в окне 08-11 UTC)"
+          else
+            docker service update --with-registry-auth \
+              --image "$REGISTRY/parser:$TAG" deepbrief_parser
+            echo "parser service updated (image rolled to $TAG)"
+          fi
+          EOF
